@@ -35,6 +35,7 @@ import zoneinfo
 
 DEFAULT_VOLUME_DIR = "/Volumes/prod/bikeshare/exports/daily-animation"
 LOCAL_TZ = zoneinfo.ZoneInfo("Europe/Zurich")
+EXPORT_READY_HOUR = 13  # the export job runs at 12:30 local time; before this hour, today's export does not exist yet
 
 
 class ExportError(Exception):
@@ -154,9 +155,15 @@ def main():
     parser.add_argument("--volume-dir", default=DEFAULT_VOLUME_DIR, help="export folder in the volume")
     parser.add_argument("--source-dir", help="read the export from a local folder instead of Databricks (tests)")
     parser.add_argument("--today", help="override today's local date, yyyy-MM-dd (tests)")
+    parser.add_argument("--hour", type=int, help="override the current local hour, 0-23 (tests)")
     args = parser.parse_args()
 
-    today = dt.date.fromisoformat(args.today) if args.today else dt.datetime.now(LOCAL_TZ).date()
+    now = dt.datetime.now(LOCAL_TZ)
+    today = dt.date.fromisoformat(args.today) if args.today else now.date()
+    hour = args.hour if args.hour is not None else now.hour
+    # A run before today's export (e.g. a scheduled run that GitHub started after midnight)
+    # can only find yesterday's export, which ends two days ago: accept it.
+    max_age_days = args.max_age_days if hour >= EXPORT_READY_HOUR else max(args.max_age_days, 2)
     if args.source_dir:
         read = dir_reader(args.source_dir)
     else:
@@ -167,7 +174,7 @@ def main():
         read = http_reader(host, token.strip(), args.volume_dir)
 
     try:
-        index = fetch(read, args.out, today, args.max_age_days)
+        index = fetch(read, args.out, today, max_age_days)
     except ExportError as e:
         print(f"::error::{e}")
         return 1
