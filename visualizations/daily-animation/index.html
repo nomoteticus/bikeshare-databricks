@@ -74,6 +74,7 @@
   .controls label, .controls .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
   .timeline { flex: 1 1 280px; min-width: 220px; }
   .timeline input { width: 100%; accent-color: var(--ink); }
+  .skipped { flex: 1 1 100%; margin: 0; font-size: 12px; color: var(--muted); }
   select { height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); font: inherit; font-size: 14px; color: var(--ink); background: #fff; }
   #playBtn { width: 48px; height: 48px; border-radius: 999px; border: none; background: var(--ink); color: #fff; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0; }
   .seg { display: flex; height: 36px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
@@ -111,7 +112,7 @@
           </span>
         </button>
         <div class="stats"><div><b id="dockedLabel" class="num w-docked">–</b> in docks</div><div><b id="outLabel" class="num w-out">–</b> out</div><div title="Share of the city's stations whose bike count changed during the hour"><b id="activeLabel" class="num w-active">–</b> active</div></div>
-        <div class="legend"><span><i class="sw-line"></i><span id="legendToday">Out today</span></span><span><i class="sw-dash"></i>Yesterday</span></div>
+        <div class="legend"><span><i class="sw-line"></i><span id="legendToday">Out today</span></span><span><i class="sw-dash"></i><span id="legendPrev">Yesterday</span></span></div>
       </div>
       <ul id="cityList" role="listbox" aria-label="Choose a city" tabindex="-1" hidden></ul>
 
@@ -135,6 +136,7 @@
     <label>Speed<select id="speedSel"><option value="0.25">0.25 s/h</option><option value="0.5">0.5 s/h</option><option value="1" selected>1 s/h</option><option value="2">2 s/h</option></select></label>
     <label>Chart shows<select id="modeSel"><option value="out" selected>Bikes out</option><option value="docked">Bikes docked</option><option value="active">Active stations (%)</option></select></label>
     <label>Bikes<select id="styleSel"><option value="bikes" selected>Bikes only</option><option value="slate">Slate pastel</option><option value="red">Classic red</option><option value="teal">Deep teal</option><option value="hivis">Hi-vis commuter</option></select></label>
+    <p id="skippedNote" class="skipped" hidden></p>
   </div>
   <p class="foot" id="foot"></p>
 </main>
@@ -565,6 +567,7 @@
     bikes: { frame: '#d62828', wheel: '#e5e7eb', spoke: '#9ca3af', rider: false }
   };
   const STATUS_LABEL = { missing: 'no data', partial: 'partial data', glitch_known: 'feed glitch', glitch_suspected: 'suspected glitch' };
+  const MIN_REAL_HOURS = 18;   // a day is shown only when at least this many of its 24 hours have real data (data_status ok)
 
   // ---------- state ----------
   const st = { index: null, city: null, data: {}, days: 7, speed: 1, mode: 'out', style: 'bikes', t: null, playing: false, clock: 0 };
@@ -623,6 +626,7 @@
     line('Bikes out', 'estimated as the most bikes docked within ±12 h minus bikes docked now; 9 bikes on the street = the city\'s busiest hour of the week.');
     line('Active stations (%)', 'share of the city\'s stations whose bike count changed during the hour (a bike taken or returned); not known yet for the latest hour.');
     line('Grey bands', 'hours filled in by the pipeline (missing data or feed glitch).');
+    line('Skipped days', 'a day with fewer than ' + MIN_REAL_HOURS + ' of 24 hours of real data is left out of the timeline.');
     const ns = index.not_shown || [];
     if (ns.length) line('Not shown', ns.map((c) => c.city_name).join(', ') + ' (' + (index.not_shown_reason || NOT_SHOWN_REASON) + ').');
     line('How it is built', 'the Databricks pipeline (ingestion, bronze/silver/gold tables) and how each metric is computed are described in ', link(DOC_URL, 'docs/DATA_PIPELINE.md'), '.');
@@ -656,9 +660,43 @@
     if (!r.ok) throw new Error(name + ': HTTP ' + r.status);
     return r.json();
   }
+  // Days with too little real data (e.g. while the pipeline was down) would only show interpolated lines:
+  // leave them out of the timeline. The kept days stay 24 hours each, so the rest of the page can keep
+  // counting in hours. d.skippedBefore[date] lists the days left out just before a kept day,
+  // d.skippedAfter the days left out after the last kept day. If no day qualifies, everything is kept.
+  function dropWeakDays(d) {
+    const real = {};
+    d.hours.forEach((h) => { real[h.date_local] = (real[h.date_local] || 0) + (h.data_status === 'ok' ? 1 : 0); });
+    const keep = (date) => real[date] >= MIN_REAL_HOURS;
+    d.skippedBefore = {}; d.skippedAfter = []; d.allDates = Object.keys(real);
+    if (!Object.keys(real).some(keep)) return;
+    let run = [], seenKept = false;
+    Object.keys(real).forEach((date) => {
+      if (!keep(date)) { run.push(date); return; }
+      if (seenKept && run.length) d.skippedBefore[date] = run;
+      run = []; seenKept = true;
+    });
+    d.skippedAfter = run;
+    d.hours = d.hours.filter((h) => keep(h.date_local));
+    d.hours.forEach((h, i) => {                                         // last hour before a gap: values are held, not blended across the gap
+      const next = d.hours[i + 1];
+      if (next && next.date_local !== h.date_local && d.skippedBefore[next.date_local]) h.beforeGap = true;
+    });
+  }
+  const dm = (iso) => iso.slice(8, 10) + '.' + iso.slice(5, 7) + '.';
+  // The look-back window counts calendar days (3 days = the last 3 dates of the export), so the days
+  // skipped inside it can be listed, e.g. ['Mon 07.12.', 'Tue 08.12.']; earlier days are not mentioned.
+  const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const weekdayOf = (iso) => WEEKDAYS[new Date(iso + 'T00:00:00Z').getUTCDay()];
+  const cutoffOf = (d) => d.allDates[Math.max(0, d.allDates.length - st.days)];   // first calendar date of the window
+  function skippedInWindow(d) {
+    const cutoff = cutoffOf(d);
+    return d.allDates.filter((date) => date >= cutoff && !(date in d.firstIdx)).map((iso) => weekdayOf(iso) + ' ' + dm(iso));
+  }
   async function loadCity(id) {
     if (!st.data[id]) {
       const d = await loadJson(id + '.json');
+      dropWeakDays(d);
       const firstIdx = {};
       d.hours.forEach((h, i) => { if (!(h.date_local in firstIdx)) firstIdx[h.date_local] = i; });
       d.firstIdx = firstIdx; d.dates = Object.keys(firstIdx);
@@ -669,13 +707,15 @@
   }
   const cur = () => st.data[st.city];
   function windowOf(d) {
-    const firstDate = d.dates[Math.max(0, d.dates.length - st.days)];
+    const cutoff = cutoffOf(d);
+    const firstDate = d.dates.find((date) => date >= cutoff) || d.dates[d.dates.length - 1];
     const start = d.firstIdx[firstDate];
     return { start: start, tMax: d.hours.length - 1 - start };
   }
   function at(d, field, a) {
     const i = clamp(Math.floor(a), 0, d.hours.length - 1), j = Math.min(d.hours.length - 1, i + 1), f = a - Math.floor(a);
     const u = d.hours[i][field], v = d.hours[j][field];
+    if (d.hours[i].beforeGap && u != null) return u;
     if (u == null) return v; if (v == null) return u;
     return u + (v - u) * f;
   }
@@ -732,6 +772,9 @@
     const s = $('scrub'); s.max = w.tMax; s.value = Math.floor(st.t + 1e-6);
     const first = d.hours[w.start], last = d.hours[d.hours.length - 1];
     $('windowLabel').textContent = 'Timeline · ' + first.weekday_local + ' ' + dmy(first.date_local) + ' 00:00 → ' + last.weekday_local + ' ' + dmy(last.date_local) + ' ' + last.hour_local.slice(11);
+    const skipped = skippedInWindow(d);
+    $('skippedNote').hidden = !skipped.length;
+    $('skippedNote').textContent = skipped.length ? 'Days skipped (no data): ' + skipped.join(', ') : '';
     $('daysSel').value = String(st.days); $('speedSel').value = String(st.speed); $('styleSel').value = st.style;
     $('modeSel').value = st.mode;
     $('legendToday').textContent = { out: 'Out today', docked: 'Docked today', active: 'Active today' }[st.mode];
@@ -847,11 +890,13 @@
       pill(X0 - 70, y - 10, 62, 20, '#1d2230', 0.7); text(fmtV(v), X0 - 39, y + 0.5, '600 12px Inter, sans-serif', '#ffffff');
     });
     const di = d.dates.indexOf(h0.date_local);
+    const gap = d.skippedBefore[h0.date_local];                         // days left out just before this day
+    $('legendPrev').textContent = (di > 0 && gap) ? d.hours[d.firstIdx[d.dates[di - 1]]].weekday_local + ' ' + dm(d.dates[di - 1]) : 'Yesterday';
     if (di > 0) {
       const p0 = d.firstIdx[d.dates[di - 1]];
       ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.lineWidth = 2; ctx.setLineDash([6, 6]); ctx.beginPath();
       let pen = false;
-      for (let q = p0; q <= p0 + 24 && q < d.hours.length; q += 0.5) { const v = at(d, field, q); if (v == null) { pen = false; continue; } const x = X0 + (q - p0) / 24 * XW, y = yOf(v); pen ? ctx.lineTo(x, y) : ctx.moveTo(x, y); pen = true; }
+      for (let q = p0; q <= p0 + (gap ? 23.5 : 24) && q < d.hours.length; q += 0.5) { const v = at(d, field, q); if (v == null) { pen = false; continue; } const x = X0 + (q - p0) / 24 * XW, y = yOf(v); pen ? ctx.lineTo(x, y) : ctx.moveTo(x, y); pen = true; }
       ctx.stroke(); ctx.setLineDash([]);
     }
     const pts = [];                                                     // hours without a value (e.g. the latest hour's activity) are skipped
